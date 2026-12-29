@@ -1,8 +1,8 @@
 /* Minimal service worker so the site can be installed like an app. */
 // The household tracker shares this github.io address: only ever delete caches with our own prefix.
 const PREFIX = 'khoroch-shell-';
-const CACHE = PREFIX + 'v3';
-const SHELL = ['./', './index.html', './goats-v1.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './login-bg.jpg', './bleat.mp3', './NotoSansBengali-Regular.ttf'];
+const CACHE = PREFIX + 'v4';
+const SHELL = ['./', './index.html', './goats-v2.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './login-bg.jpg', './bleat.mp3', './NotoSansBengali-Regular.ttf'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

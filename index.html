@@ -1766,7 +1766,7 @@ $('restoreFile').onchange = async ev => {
 /* ---------- goats: separate file, loaded only when needed ---------- */
 let goatsLoading = null, goatsMod = null;
 function loadGoats() {
-  goatsLoading ??= import('./goats-v1.js').then(m => goatsMod = m.createGoats({
+  goatsLoading ??= import('./goats-v2.js').then(m => goatsMod = m.createGoats({
     root: $('goatView'), db, fs: { collection, doc, onSnapshot, writeBatch },
     bn, en, esc, iso, bnDate, money, toast, uid, ensureFont: ensurePdfFont,
     user: () => Store.user, onPending: v => { goatsPending = v; setSync(); }, onDue: showGoatDue,
