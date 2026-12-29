@@ -85,6 +85,13 @@
   .side { position: sticky; top: 14px; display: grid; gap: 14px; }
   .main { display: grid; gap: 14px; min-width: 0; }
 
+  /* ---------- expenses / goats switch ---------- */
+  .main-tabs { display: flex; gap: 8px; margin-top: 14px; }
+  .main-tabs button { flex: 1; min-height: 46px; border: 1px solid var(--line); border-radius: 12px; background: #fff; color: var(--g8); font-weight: 700; }
+  .main-tabs button.on { background: var(--g8); color: #fff; }
+  .main-tabs i { font-style: normal; background: var(--red); color: #fff; border-radius: 10px; padding: 0 8px; font-size: 12.5px; margin-left: 4px; }
+  body.goats .app > :not(.hero):not(.main-tabs):not(#goatView), body.goats .fab, body.goats #pdfBtn { display: none !important; }
+
   /* ---------- form ---------- */
   .card.form-card { transition: box-shadow .2s, border-color .2s; }
   .card.form-card.editing { border-color: var(--gold); box-shadow: 0 0 0 4px rgba(224,160,32,.18), var(--shadow); }
@@ -393,6 +400,12 @@
       </div>
     </div>
   </header>
+
+  <div class="main-tabs" id="mainTabs">
+    <button type="button" class="on" id="tabExp">💰 খরচ</button>
+    <button type="button" id="tabGoat">🐐 ছাগল<i id="goatDue" hidden></i></button>
+  </div>
+  <section id="goatView" hidden></section>
 
   <div class="card install-banner" id="installBanner" hidden>
     <div style="font-size:34px">📲</div>
@@ -717,7 +730,7 @@ async function unlockAudio() {
 }
 
 function playBleat() {
-  if (isMuted() || document.hidden) return Promise.resolve(false);
+  if (isMuted() || document.hidden || document.body.classList.contains('quiet')) return Promise.resolve(false);
   try {
     bleat.muted = false;
     bleat.volume = 1;
@@ -825,11 +838,13 @@ async function hideGate() {
   }
 }
 
-function setSync(meta) {
+let lastMeta, goatsPending = false;
+function setSync(meta = lastMeta) {
+  lastMeta = meta;
   const pill = $('syncPill');
   pill.classList.remove('pending', 'offline');
   if (!navigator.onLine) { pill.classList.add('offline'); $('syncText').textContent = 'অফলাইন — অনলাইনে এলে সিঙ্ক হবে'; }
-  else if (meta?.hasPendingWrites) { pill.classList.add('pending'); $('syncText').textContent = 'সিঙ্ক হচ্ছে…'; }
+  else if (meta?.hasPendingWrites || goatsPending) { pill.classList.add('pending'); $('syncText').textContent = 'সিঙ্ক হচ্ছে…'; }
   else $('syncText').textContent = 'ক্লাউডে সংরক্ষিত';
 }
 addEventListener('online', () => setSync());
@@ -1711,15 +1726,16 @@ async function downloadPdf() {
 $('pdfBtn').onclick = () => { downloadPdf(); };
 $('pdfBtn2').onclick = () => { downloadPdf(); };
 
-$('backupBtn').onclick = () => {
-  const backup = { version: 2, exportedAt: new Date().toISOString(), entries: Store.entries, activity: Store.activity };
+$('backupBtn').onclick = async () => {
+  const herd = await loadGoats().then(m => m.backup()).catch(() => null);
+  const backup = { version: 2, exportedAt: new Date().toISOString(), entries: Store.entries, activity: Store.activity, ...herd };
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `goat_farm_backup_${todayISO()}.json`;
   a.click();
   URL.revokeObjectURL(a.href);
-  toast('ব্যাকআপ ডাউনলোড হয়েছে ✔');
+  toast(herd ? 'ব্যাকআপ ডাউনলোড হয়েছে ✔' : 'খরচের ব্যাকআপ হয়েছে ✔ ছাগলের তথ্য আনা যায়নি');
 };
 $('restoreBtn').onclick = () => $('restoreFile').click();
 $('importBtn').onclick = () => $('restoreFile').click();
@@ -1734,16 +1750,58 @@ $('restoreFile').onchange = async ev => {
     const msg = Store.entries.length
       ? `ব্যাকআপে ${bn(data.length)}টি খরচ আছে। ক্লাউডের বর্তমান ${bn(Store.entries.length)}টি খরচ বদলে দেবেন?`
       : `ব্যাকআপ থেকে ${bn(data.length)}টি খরচ ক্লাউডে তুলবেন?`;
-    if (!confirm(msg)) return;
+    const herd = Array.isArray(parsed.goats) ? parsed.goats : [];
+    if (!confirm(msg + (herd.length ? `\n\nছাগলের ${bn(herd.length)}টি কার্ডও ফাইলে আছে। যেগুলো এখন নেই শুধু সেগুলো যোগ হবে।` : ''))) return;
     toast('ক্লাউডে তোলা হচ্ছে…');
     await Store.replaceAll(data, Array.isArray(activity) ? activity : null);
     resetForm();
     toast(`ক্লাউডে তোলা হয়েছে ✔ ${bn(data.length)}টি খরচ`);
+    if (herd.length && await loadGoats().then(g => g.restore(herd, parsed.goatEvents)).catch(() => null) === null) toast('খরচ এসেছে, কিন্তু ছাগলের তথ্য আনা যায়নি');
   } catch (err) {
     if (err && err.code) onDbError(err); else toast('ব্যাকআপ ফাইলটি সঠিক নয়');
   }
   ev.target.value = '';
 };
+
+/* ---------- goats: separate file, loaded only when needed ---------- */
+let goatsLoading = null, goatsMod = null;
+function loadGoats() {
+  goatsLoading ??= import('./goats-v1.js').then(m => goatsMod = m.createGoats({
+    root: $('goatView'), db, fs: { collection, doc, onSnapshot, writeBatch },
+    bn, en, esc, iso, bnDate, money, toast, uid, ensureFont: ensurePdfFont,
+    user: () => Store.user, onPending: v => { goatsPending = v; setSync(); }, onDue: showGoatDue,
+  })).catch(err => { goatsLoading = null; throw err; });
+  return goatsLoading;
+}
+function showTab(goat) {
+  document.body.classList.toggle('goats', goat);
+  $('goatView').hidden = !goat;
+  $('tabExp').classList.toggle('on', !goat);
+  $('tabGoat').classList.toggle('on', goat);
+  if (!goat) goatsMod?.hide();
+}
+async function openGoats(state) {
+  showTab(true);
+  try {
+    const m = await loadGoats();
+    state ? m.show(state) : m.go({ v: 'list' });
+  } catch (err) {
+    console.error(err);
+    showTab(false);
+    toast('ছাগলের পাতা খোলেনি। ইন্টারনেট দেখে আবার চেষ্টা করুন।');
+  }
+}
+// Counts from the dates the goat page last saved on this phone, so opening the app costs no extra reads.
+function showGoatDue() {
+  let n = 0;
+  try { n = JSON.parse(localStorage.getItem('goatfarm_due') || '[]').filter(x => x <= todayISO()).length; } catch (_) {}
+  $('goatDue').hidden = !n;
+  $('goatDue').textContent = bn(n);
+}
+$('tabExp').onclick = () => showTab(false);
+$('tabGoat').onclick = () => { if (!document.body.classList.contains('goats')) openGoats(); };
+addEventListener('popstate', ev => { const st = ev.state?.gv; if (st && auth.currentUser) openGoats(st); else showTab(false); });
+showGoatDue();
 
 /* ---------- PWA install ---------- */
 const INSTALL_HIDE = 'goatfarm_install_hide';
@@ -1799,6 +1857,8 @@ resetForm();
 showGate('loading', 'লোড হচ্ছে…');
 onAuthStateChanged(auth, user => {
   Store.stop();
+  goatsMod?.stop();
+  showTab(false);
   if (!user) {
     welcomed = false;
     pendingWelcomeSound = false;
