@@ -1,7 +1,7 @@
 /* Goat cards: one record per goat, dated events, due list and a buyer card.
    Loaded on demand by index.html, with its own collections, listeners and error handling,
    so a problem here can never stop the expense tracker.
-   Cached by the service worker: when this file changes, rename it (goats-v3.js) in index.html and sw.js. */
+   Cached by the service worker: when this file changes, rename it (goats-v4.js) in index.html and sw.js. */
 const TYPES = {
   vaccine: ['💉', 'টিকা'], worm: ['💊', 'কৃমির ওষুধ'], sick: ['🤒', 'অসুখ'],
   weight: ['⚖️', 'ওজন'], breed: ['🍼', 'প্রজনন / বাচ্চা'], note: ['📝', 'অন্যান্য'],
@@ -30,6 +30,7 @@ const CSS = `
 .gv-num.on{background:var(--g8);color:#fff;border-color:var(--g8)}.gv-num.done{background:var(--g1);color:var(--g8);border-style:dashed;font-size:15px}
 .gv-top{display:flex;gap:12px;align-items:center}
 .gv-ill{display:flex;gap:10px;align-items:center;justify-content:space-between;background:#fdecea;color:#8f2a1f;border-radius:12px;padding:10px 12px;margin-top:12px;font-size:14px}.gv-ill .btn{flex:none;padding:10px 12px;font-size:14px}
+.gv-ill.preg{background:#fdeef4;color:#7a2450}
 .gv-four{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}.gv-four .btn{min-height:58px;padding:8px;font-size:15px;border:1px solid #b9cfbf;background:#fff}
 .gv-sheet{position:fixed;inset:0;z-index:45;background:var(--g0);overflow-y:auto;padding:calc(12px + env(safe-area-inset-top,0px)) 14px calc(110px + env(safe-area-inset-bottom,0px))}
 .gv-in{max-width:560px;margin:0 auto}.gv-sheet .card{margin-bottom:12px}
@@ -145,13 +146,29 @@ export function createGoats(d) {
   inHome('#gvQ').addEventListener('keydown', ev => { if (ev.key === 'Enter') { const f = home.querySelector('.gv-goat'); if (f) f.click(); } });
 
   // A real drop between two scale readings, big enough not to be a full or empty stomach.
+  // Breeding events: code 'mated' or 'born'; older ones without a code count as a birth.
+  const CARRY = 150;
+  const addDays = (s, n) => { const [y, m, x] = s.split('-').map(Number); return iso(new Date(y, m - 1, x + n)); };
+  const births = g => evOf(g, 'breed').filter(x => x.code !== 'mated');
+  const bornAfter = (g, date) => births(g).map(x => x.date).filter(x => x > date).sort()[0];
+  function preg(g) {
+    if (g.sex !== 'f' || g.status !== 'active') return null;
+    const m = evOf(g, 'breed').find(x => x.code === 'mated');
+    return !m || m.failedOn || births(g).some(x => x.date >= m.date) ? null : { ev: m, due: addDays(m.date, CARRY) };
+  }
+  // Time spent carrying: weight then includes the kids, so it is never read as fattening.
+  function carrying(g) {
+    const now = preg(g)?.ev.id;
+    return evOf(g, 'breed').filter(x => x.code === 'mated' && !x.failedOn).map(x => ({ from: x.date, to: bornAfter(g, x.date) || (x.id === now ? '9999' : addDays(x.date, CARRY)) }));
+  }
+  const withKids = (g, date) => carrying(g).some(p => date >= p.from && date < p.to);
   function loss(g) {
     const w = evOf(g, 'weight').filter(x => !x.kgApprox), now = w[0];
     if (!now || days(now.date) < -60) return null;
     const at = x => days(now.date) - days(x.date);
     const top = w.slice(1).filter(x => at(x) >= 14 && at(x) <= 120).sort((a, b) => b.kg - a.kg)[0];
     if (!top || top.kg - now.kg < 1 || (top.kg - now.kg) / top.kg < .1) return null;
-    return evOf(g, 'breed').some(x => x.date >= top.date && x.date <= now.date) ? null : { from: top.kg, to: now.kg };
+    return births(g).some(x => x.date >= top.date && x.date <= now.date) ? null : { from: top.kg, to: now.kg };
   }
   const nums = (gs, max = 6) => gs.slice(0, max).map(g => bn(g.no)).join(', ') + (gs.length > max ? ` +${bn(gs.length - max)}` : '');
   const lateText = n => n < 0 ? `${bn(-n)} দিন পেরিয়েছে` : n ? `${bn(n)} দিন পরে` : 'আজ';
@@ -173,7 +190,7 @@ export function createGoats(d) {
       return;
     }
     const all = dues();
-    try { localStorage.setItem(DUE_KEY, JSON.stringify(all.map(x => x.ev.nextDate))); } catch (_) {}
+    try { localStorage.setItem(DUE_KEY, JSON.stringify([...all.map(x => x.ev.nextDate), ...active().map(g => preg(g)?.due).filter(Boolean)])); } catch (_) {}
     d.onDue();
     if (onPage) page.innerHTML = goatHTML(g); else drawHome(all);
   }
@@ -191,6 +208,9 @@ export function createGoats(d) {
     const tasks = [];
     if (ill.length > 2) tasks.push(task('🤒', `${bn(ill.length)}টি ছাগল অসুস্থ`, `নম্বর ${nums(ill)}`, 'data-gv="filter" data-f="ill"'));
     else ill.forEach(g => { const x = illOpen(g)[0]; tasks.push(task('🤒', `${bn(g.no)} নম্বর অসুস্থ`, `${esc(x.title)} · ${bnDate(x.date)} থেকে`, `data-gv="goat" data-id="${g.id}"`)); });
+    const kids = act.filter(preg).map(g => ({ g, due: preg(g).due })).sort((a, b) => a.due.localeCompare(b.due));
+    const kidTask = k => task('🍼', `${bn(k.g.no)} নম্বরের বাচ্চা হওয়ার সময়`, `আনুমানিক ${bnDate(k.due)} · ${lateText(days(k.due))}`, `data-gv="goat" data-id="${k.g.id}"`);
+    kids.filter(k => days(k.due) <= 7).forEach(k => tasks.push(kidTask(k)));
     byMed(all.filter(x => x.in <= 7)).forEach(m => tasks.push(medTask(m)));
     if (thin.length) tasks.push(task('⚖️', `${bn(thin.length)}টির ওজন কমেছে`, `নম্বর ${nums(thin)} · আবার মেপে দেখুন`, 'data-gv="filter" data-f="thin"'));
     inHome('#gvTop').innerHTML = act.length ? `<div class="card" style="margin-top:14px"><h2>আজকের কাজ</h2>${tasks.slice(0, allTasks ? 99 : 4).join('') || '<span class="hint">আজ কোনো কাজ বাকি নেই ✔</span>'}
@@ -198,9 +218,10 @@ export function createGoats(d) {
       <div class="gv-bar"><button class="btn primary" data-gv="med">💉 টিকা / ওষুধ দিয়েছি</button><button class="btn primary" data-gv="weigh">⚖️ ওজন মাপা</button></div>` : '<div style="height:14px"></div>';
     drawList();
     const later = byMed(all.filter(x => x.in > 7 && x.in <= 30)), none = act.filter(g => !evOf(g, 'vaccine').length);
-    const unweighed = act.some(g => evOf(g, 'weight').length) ? act.filter(g => { const w = evOf(g, 'weight')[0]; return !w || days(w.date) < -60; }) : [];
+    const unweighed = act.some(g => evOf(g, 'weight').length) ? act.filter(g => { const w = evOf(g, 'weight')[0], p = preg(g); if (p && days(p.due) <= 30) return false; return !w || days(w.date) < -60; }) : [];
     const gone = goats.filter(g => g.status !== 'active').sort((a, b) => (b.statusDate || '').localeCompare(a.statusDate || ''));
-    const bits = [later.length && `<h2>৮ থেকে ৩০ দিনের মধ্যে</h2>${later.map(medTask).join('')}`, none.length && `<p><b>টিকার কোনো রেকর্ড নেই: ${bn(none.length)}টি</b><br><span class="gv-sub">নম্বর ${nums(none, 100)}</span></p>`,
+    const soonKids = kids.filter(k => days(k.due) > 7 && days(k.due) <= 30);
+    const bits = [soonKids.length && soonKids.map(kidTask).join(''), later.length && `<h2>৮ থেকে ৩০ দিনের মধ্যে</h2>${later.map(medTask).join('')}`, none.length && `<p><b>টিকার কোনো রেকর্ড নেই: ${bn(none.length)}টি</b><br><span class="gv-sub">নম্বর ${nums(none, 100)}</span></p>`,
       unweighed.length && `<p><b>২ মাস ওজন মাপা হয়নি: ${bn(unweighed.length)}টি</b><br><span class="gv-sub">নম্বর ${nums(unweighed, 100)}</span></p>`,
       gone.length && `<h2 style="margin-top:14px">বিক্রি বা মারা যাওয়া (${bn(gone.length)})</h2>${gone.map(g => goatRow(g)).join('')}`].filter(Boolean);
     inHome('#gvLater').innerHTML = bits.length ? `<button class="btn ghost" style="width:100%" data-gv="later">${laterOpen ? '▲' : '▼'} পরে আসছে ও পুরোনো ছাগল</button>${laterOpen ? `<div class="card" style="margin-top:8px">${bits.join('')}</div>` : ''}` : '';
@@ -210,18 +231,18 @@ export function createGoats(d) {
     const w = evOf(g, 'weight')[0], on = g.status === 'active', l = on && loss(g);
     const late = on ? latestPer(g).filter(x => x.nextDate && days(x.nextDate) <= 0) : [];
     const tag = !on ? `<span class="gv-tag">${STATUS[g.status]}</span>` : clash ? '<span class="gv-tag bad">একই নম্বর দুইটির</span>' : illOpen(g).length ? '<span class="gv-tag bad">🤒 অসুস্থ</span>'
-      : l ? `<span class="gv-tag warn">⚖️ ${bn(l.from)} → ${bn(l.to)}</span>` : late.length ? `<span class="gv-tag warn">${TYPES[late[0].type][0]} বাকি</span>` : '';
+      : l ? `<span class="gv-tag warn">⚖️ ${bn(l.from)} → ${bn(l.to)}</span>` : late.length ? `<span class="gv-tag warn">${TYPES[late[0].type][0]} বাকি</span>` : preg(g) ? '<span class="gv-tag" style="background:#fdeef4;color:#7a2450">🍼 গর্ভবতী</span>' : '';
     return `<button class="gv-goat ${on ? '' : 'gv-off'}" data-gv="goat" data-id="${g.id}"><span class="gv-no">${bn(g.no)}</span><span style="flex:1"><b>${SEX[g.sex] || 'ছাগল'}</b><br><span class="gv-sub">${w ? `${kgText(w)} · ${bnDate(w.date)}` : 'ওজন লেখা নেই'}</span></span>${tag}</button>`;
   }
   function drawList() {
-    const act = active(), q = en(inHome('#gvQ').value).replace(/\D/g, ''), sets = { all: act, ill: act.filter(g => illOpen(g).length), thin: act.filter(loss) };
+    const act = active(), q = en(inHome('#gvQ').value).replace(/\D/g, ''), sets = { all: act, ill: act.filter(g => illOpen(g).length), thin: act.filter(loss), preg: act.filter(preg) };
     if (!sets[filter].length) filter = 'all';
     const count = act.reduce((m, g) => m.set(g.no, (m.get(g.no) || 0) + 1), new Map());
     let rows = sets[filter];
     if (q) rows = act.filter(g => String(g.no).startsWith(q)).sort((a, b) => (String(b.no) === q) - (String(a.no) === q) || a.no - b.no);
     inHome('#gvCount').textContent = `সব ছাগল (${bn(act.length)})`;
     inHome('#gvQ').hidden = act.length < 6;
-    inHome('#gvFilters').innerHTML = q || (!sets.ill.length && !sets.thin.length) ? '' : [['all', 'সব'], ['ill', '🤒 অসুস্থ'], ['thin', '⚖️ ওজন কমেছে']].filter(([k]) => sets[k].length).map(([k, t]) => `<button class="chip ${k === filter ? 'on' : ''}" data-gv="filter" data-f="${k}">${t} (${bn(sets[k].length)})</button>`).join('');
+    inHome('#gvFilters').innerHTML = q || (!sets.ill.length && !sets.thin.length && !sets.preg.length) ? '' : [['all', 'সব'], ['ill', '🤒 অসুস্থ'], ['thin', '⚖️ ওজন কমেছে'], ['preg', '🍼 গর্ভবতী']].filter(([k]) => sets[k].length).map(([k, t]) => `<button class="chip ${k === filter ? 'on' : ''}" data-gv="filter" data-f="${k}">${t} (${bn(sets[k].length)})</button>`).join('');
     inHome('#gvList').innerHTML = !act.length ? '<div class="empty"><div class="big">🐐</div>প্রথম ছাগলটি যোগ করুন</div>' : !rows.length ? `<div class="empty">${bn(q)} নম্বরের কোনো ছাগল নেই</div>`
       : rows.slice(0, allRows || q ? 999 : 20).map(g => goatRow(g, count.get(g.no) > 1)).join('') + (rows.length > 20 && !allRows && !q ? `<button class="btn ghost" style="width:100%" data-gv="rows">সব দেখুন (${bn(rows.length)})</button>` : '');
   }
@@ -231,26 +252,31 @@ export function createGoats(d) {
     if (!w.length) return '';
     if (w.length < 2 || w[0].date === w[w.length - 1].date) return `<div class="card"><h2>⚖️ ওজন</h2><b>${kgText(w[w.length - 1])}</b> <span class="gv-sub">${bnDate(w[w.length - 1].date)}</span><p class="hint">আরেকবার মাপলে গ্রাফ দেখা যাবে।</p></div>`;
     const a = w[0], b = w[w.length - 1], d0 = days(a.date), span = days(b.date) - d0, lo = Math.min(...w.map(x => x.kg)), hi = Math.max(...w.map(x => x.kg)), pad = Math.max(1, (hi - lo) * .15);
-    const X = x => 24 + (days(x.date) - d0) / span * 292, Y = x => 96 - (x.kg - lo + pad) / (hi - lo + pad * 2) * 74, diff = Math.round((b.kg - a.kg) * 10) / 10;
+    const X = x => 24 + (days(x.date) - d0) / span * 292, Y = x => 96 - (x.kg - lo + pad) / (hi - lo + pad * 2) * 74;
     const falls = x => x === b && w[w.length - 2].kg > x.kg;
     const lab = (x, anchor) => `<text x="${X(x) + (anchor === 'start' ? -8 : 8)}" y="${Y(x) + (falls(x) ? 20 : -10)}" text-anchor="${anchor}" font-size="14" font-weight="700" fill="#1f2d24">${bn(x.kg)}</text><text x="${X(x) + (anchor === 'start' ? -8 : 8)}" y="132" text-anchor="${anchor}" font-size="11" fill="#55695c">${bnDate(x.date)}</text>`;
-    const time = span >= 45 ? `${bn(Math.round(span / 30.4))} মাসে` : `${bn(span)} দিনে`;
-    return `<div class="card"><h2>⚖️ ওজন</h2><b style="color:${diff < 0 ? '#a93226' : 'var(--g8)'}">${time} ${diff > 0 ? `${bn(diff)} কেজি বেড়েছে` : diff < 0 ? `${bn(-diff)} কেজি কমেছে` : 'ওজন একই আছে'}</b>
-      <svg viewBox="0 0 340 138" role="img" aria-label="ওজনের গ্রাফ" style="width:100%;display:block"><polyline points="${w.map(x => `${X(x).toFixed(1)},${Y(x).toFixed(1)}`).join(' ')}" fill="none" stroke="#1b5e3a" stroke-width="2.5" stroke-linejoin="round"/>
-      ${w.map(x => `<circle cx="${X(x).toFixed(1)}" cy="${Y(x).toFixed(1)}" r="4" fill="${x.kgApprox ? '#fff' : '#1b5e3a'}" stroke="#1b5e3a" stroke-width="2"/>`).join('')}${lab(a, 'start')}${lab(b, 'end')}</svg>${w.some(x => x.kgApprox) ? '<span class="hint">ফাঁকা গোল মানে আন্দাজে লেখা ওজন।</span>' : ''}</div>`;
+    // Growth is judged on weights without kids inside: before a pregnancy against after the birth.
+    const own = w.filter(x => !withKids(g, x.date)), o1 = own[0], o2 = own[own.length - 1], heavy = withKids(g, b.date), skipped = own.length < w.length;
+    const diff = o1 && o1 !== o2 ? Math.round((o2.kg - o1.kg) * 10) / 10 : null, gap = diff === null ? 0 : days(o2.date) - days(o1.date);
+    const px = s => 24 + Math.min(1, Math.max(0, (days(s) - d0) / span)) * 292;
+    const bands = carrying(g).filter(p => p.from < b.date && p.to > a.date).map(p => { const x1 = px(p.from), x2 = p.to === '9999' ? 332 : px(p.to); return `<rect x="${x1.toFixed(1)}" y="4" width="${Math.max(2, x2 - x1).toFixed(1)}" height="108" fill="#fbdce8"/>`; }).join('');
+    const time = gap >= 45 ? `${bn(Math.round(gap / 30.4))} মাসে` : `${bn(gap)} দিনে`;
+    return `<div class="card"><h2>⚖️ ওজন</h2><b style="color:${!heavy && diff < 0 ? '#a93226' : 'var(--g8)'}">${heavy || diff === null ? `এখন ${kgText(b)}` : `${skipped ? 'গর্ভের সময় বাদ দিয়ে ' : ''}${time} ${diff > 0 ? `${bn(diff)} কেজি বেড়েছে` : diff < 0 ? `${bn(-diff)} কেজি কমেছে` : 'ওজন একই আছে'}`}</b>
+      <svg viewBox="0 0 340 138" role="img" aria-label="ওজনের গ্রাফ" style="width:100%;display:block">${bands}<polyline points="${w.map(x => `${X(x).toFixed(1)},${Y(x).toFixed(1)}`).join(' ')}" fill="none" stroke="#1b5e3a" stroke-width="2.5" stroke-linejoin="round"/>
+      ${w.map(x => `<circle cx="${X(x).toFixed(1)}" cy="${Y(x).toFixed(1)}" r="4" fill="${x.kgApprox ? '#fff' : '#1b5e3a'}" stroke="#1b5e3a" stroke-width="2"/>`).join('')}${lab(a, 'start')}${lab(b, 'end')}</svg>${bands ? `<span class="hint"><span style="color:#d86a98">■</span> ${heavy ? 'গোলাপি অংশে গর্ভবতী, এই ওজনে বাচ্চাও আছে।' : 'গোলাপি অংশে গর্ভবতী ছিল।'}</span><br>` : ''}${w.some(x => x.kgApprox) ? '<span class="hint">ফাঁকা গোল মানে আন্দাজে লেখা ওজন।</span>' : ''}</div>`;
   }
 
   function evHTML(x) {
-    const bits = [bnDate(x.date), x.detail && esc(x.detail), x.recoveredOn ? `সুস্থ: ${bnDate(x.recoveredOn)}` : x.type === 'sick' && 'এখনো অসুস্থ', x.by && esc(x.by)].filter(Boolean);
+    const bits = [bnDate(x.date), x.detail && esc(x.detail), x.recoveredOn ? `সুস্থ: ${bnDate(x.recoveredOn)}` : x.type === 'sick' && 'এখনো অসুস্থ', x.failedOn && 'গর্ভ ধরেনি', x.by && esc(x.by)].filter(Boolean);
     return `<button class="gv-task" data-gv="edit" data-id="${x.id}"><span class="gv-ic">${TYPES[x.type][0]}</span><span><b>${esc(nameOf(x))}${x.type === 'weight' ? ': ' + kgText(x) : ''}</b><br><span class="gv-sub">${bits.join(' · ')}${x.secret ? `<br>🔒 ${esc(x.secret)}` : ''}</span></span><span class="gv-go">✏️</span></button>`;
   }
   function goatHTML(g) {
-    const on = g.status === 'active', w = evOf(g, 'weight')[0], per = latestPer(g), evs = evOf(g);
+    const p = preg(g), on = g.status === 'active', w = evOf(g, 'weight')[0], per = latestPer(g), evs = evOf(g);
     const act = (k, t) => `<button class="btn light" data-gv="${k}">${t}</button>`, row = (k, t) => `<button class="gv-task" data-gv="${k}"><b>${t}</b><span class="gv-go">›</span></button>`;
     return `<div style="margin:14px 0"><button class="btn light" data-gv="back">← সব ছাগল</button></div>
       <div class="card ${on ? '' : 'gv-off'}"><div class="gv-top"><span class="gv-no">${bn(g.no)}</span><div><b>${esc(title(g))}</b><br><span class="gv-sub">${[g.color && esc(g.color), age(g), w && kgText(w)].filter(Boolean).join(' · ')}</span></div></div>
-      ${on ? illOpen(g).map(x => `<div class="gv-ill"><span><b>🤒 ${esc(x.title)}</b><br>${bnDate(x.date)} থেকে অসুস্থ</span><button class="btn white sm" data-gv="well" data-id="${x.id}">✔ সুস্থ হয়েছে</button></div>`).join('') : `<p><span class="gv-tag">${STATUS[g.status]}${g.statusDate ? ': ' + bnDate(g.statusDate) : ''}</span></p><button class="btn light" data-gv="revive">↩ খামারে ফিরিয়ে আনুন</button>`}</div>
-      ${on ? `<div class="gv-four">${act('weigh1', '⚖️ ওজন লিখুন')}${act('sick', '🤒 অসুস্থ হয়েছে')}${act('med1', '💉 টিকা / ওষুধ দিয়েছি')}${act('other', g.sex === 'f' ? '🍼 বাচ্চা / অন্য কিছু' : '📝 অন্য কিছু')}</div>` : ''}
+      ${on ? illOpen(g).map(x => `<div class="gv-ill"><span><b>🤒 ${esc(x.title)}</b><br>${bnDate(x.date)} থেকে অসুস্থ</span><button class="btn white sm" data-gv="well" data-id="${x.id}">✔ সুস্থ হয়েছে</button></div>`).join('') + (p ? `<div class="gv-ill preg"><span><b>🍼 সম্ভবত গর্ভবতী</b><br>পাঁঠা দেখানো: ${bnDate(p.ev.date)}<br>বাচ্চা হতে পারে: ${bnDate(p.due)}-এর কাছাকাছি (${lateText(days(p.due))})</span><span style="display:grid;gap:6px"><button class="btn white sm" data-gv="born">✔ বাচ্চা দিয়েছে</button><button class="btn white sm" data-gv="nopreg" data-id="${p.ev.id}">গর্ভ ধরেনি</button></span></div>` : '') : `<p><span class="gv-tag">${STATUS[g.status]}${g.statusDate ? ': ' + bnDate(g.statusDate) : ''}</span></p><button class="btn light" data-gv="revive">↩ খামারে ফিরিয়ে আনুন</button>`}</div>
+      ${on ? `<div class="gv-four">${act('weigh1', '⚖️ ওজন লিখুন')}${act('sick', '🤒 অসুস্থ হয়েছে')}${act('med1', '💉 টিকা / ওষুধ দিয়েছি')}${act('other', g.sex === 'f' ? '🍼 গর্ভ / বাচ্চা / অন্য' : '📝 অন্য কিছু')}</div>` : ''}
       ${graph(g)}<div class="card"><h2>💉 টিকা ও কৃমির ওষুধ</h2>${per.length ? per.map(x => { const n = x.nextDate ? days(x.nextDate) : null; return `<div class="gv-line"><span><b>${esc(nameOf(x))}</b><br><span class="gv-sub">শেষ দিয়েছেন: ${bnDate(x.date)}<br>${x.nextDate ? `পরের বার: ${bnDate(x.nextDate)}${on ? ` (${lateText(n)})` : ''}` : 'পরের তারিখ দেওয়া নেই'}</span></span>${on && n !== null && n <= 7 ? `<button class="btn primary sm" style="flex:none;font-size:14px;padding:10px 12px" data-gv="give" data-one="${g.id}" data-type="${x.type}" data-code="${esc(codeOf(x))}">✔ দিয়েছি</button>` : ''}</div>`; }).join('') : '<span class="hint">এখনো কিছু লেখা নেই।</span>'}</div>
       <div class="card"><h2>ইতিহাস</h2>${evs.length ? evs.slice(0, allHist ? 999 : 5).map(evHTML).join('') + (evs.length > 5 && !allHist ? `<button class="btn ghost sm" data-gv="hist">আরও ${bn(evs.length - 5)}টি দেখুন</button>` : '') : '<span class="hint">টিকা, অসুখ, ওজন যা লিখবেন সব এখানে থাকবে।</span>'}
       <p class="hint">${g.arrived ? `খামারে এসেছে: ${bnDate(g.arrived)}` : ''}${g.price ? `${g.arrived ? ' · ' : ''}কেনা দাম: ${money(g.price)} (মোট খরচে যোগ হয় না)` : ''}${g.secret ? `<br>🔒 ${esc(g.secret)}` : ''}</p></div>
@@ -326,7 +352,7 @@ export function createGoats(d) {
       ${did.length ? `<div class="field"><label>আজ দেওয়া হয়েছে লেখা আছে: ${bn(did.length)}টি (ভুল হলে নম্বরে চাপুন)</label><div class="gv-nums">${did.map(g => `<button type="button" class="gv-num done" data-did="${g.id}">✔ ${bn(g.no)}</button>`).join('')}</div></div>` : ''}</div>
       <div class="card">${when()}<div id="gvNextLine" class="gv-row"></div><div id="gvNextPick">${field('পরের বার কবে? <span class="hint" style="font-weight:400">(ডাক্তারের কথামতো)</span>', pick('nextIn', NEXT))}${inp('nextDate', '', `type="date" min="${today()}" hidden aria-label="পরের তারিখ"`)}</div>
       ${more((s.type === 'worm' ? field('ওষুধের নাম', inp('title')) : '') + extra())}</div>
-      <div class="gv-foot"><div class="gv-err" role="alert"></div><button class="btn primary" style="width:100%"></button><div class="gv-sub" id="gvLeft"></div></div></form>`);
+      <div class="gv-foot"><div class="gv-sub" id="gvPreg" style="color:#7a2450;font-weight:600"></div><div class="gv-err" role="alert"></div><button class="btn primary" style="width:100%"></button><div class="gv-sub" id="gvLeft"></div></div></form>`);
     let manual = false;
     const herd = () => events.filter(x => codeOf(x) === s.code && /^\d+m$/.test(x.nextIn || '')).sort(byNew)[0]?.nextIn;
     const guess = () => { const v = new Set([...chosen].map(id => last(goats.find(x => x.id === id) || {})?.nextIn).filter(x => /^\d+m$/.test(x || ''))); return v.size === 1 ? [...v][0] : v.size ? '' : herd() || ''; };
@@ -344,6 +370,8 @@ export function createGoats(d) {
       b.disabled = !chosen.size;
       const out = rest.filter(g => !chosen.has(g.id));
       q('#gvLeft').textContent = !chosen.size ? '' : left ? `বাকি ${bn(left)}টি তালিকায় থেকে যাবে (নম্বর ${nums(due.filter(g => !chosen.has(g.id)))})` : out.length && out.length <= 10 && chosen.size > 5 ? `বাদ: ${nums(out, 10)}` : '';
+      const carry = active().filter(g => chosen.has(g.id) && preg(g));
+      q('#gvPreg').textContent = carry.length ? `🍼 ${nums(carry)} নম্বর গর্ভবতী। দেওয়া যাবে কিনা ডাক্তারকে জিজ্ঞেস করুন।` : '';
       const clear = q('[data-all=none]'); if (clear) clear.hidden = !chosen.size;
     };
     sheet.onchange = ev => sync(ev.target.name);
@@ -417,24 +445,36 @@ export function createGoats(d) {
 
   const NAMES = { sick: 'কী অসুখ বা লক্ষণ? *', breed: 'কী হয়েছে? *', note: 'কী লিখবেন? *', worm: 'ওষুধের নাম', vaccine: 'টিকার নাম *' };
   function eventForm(g, type, old) {
-    const other = !old && type === 'other', f = g.sex === 'f', reminds = type === 'vaccine' || type === 'worm';
+    const born = type === 'born', other = !old && (type === 'other' || born), f = g.sex === 'f', reminds = type === 'vaccine' || type === 'worm';
     if (other) type = 'note';
-    openSheet(old ? `${TYPES[type][0]} লেখাটা ঠিক করুন` : `${bn(g.no)} নম্বর: ${type === 'sick' ? 'অসুস্থ হয়েছে' : f ? 'বাচ্চা / অন্য কিছু' : 'অন্য কিছু'}`, `<form class="card" novalidate>
-      ${other && f ? field('কোনটা?', pick('type', { breed: '🍼 প্রজনন বা বাচ্চা', note: '📝 অন্য কিছু' }, 'breed')) : `<input type="hidden" name="type" value="${type}">`}
+    const kinds = f && (other || type === 'breed');
+    openSheet(old ? `${TYPES[type][0]} লেখাটা ঠিক করুন` : `${bn(g.no)} নম্বর: ${type === 'sick' ? 'অসুস্থ হয়েছে' : f ? 'গর্ভ, বাচ্চা বা অন্য কিছু' : 'অন্য কিছু'}`, `<form class="card" novalidate>
+      ${kinds ? field('কী হয়েছে? *', pick('kind', { mated: 'পাঁঠা দেখানো হয়েছে', born: '🍼 বাচ্চা দিয়েছে', ...(old ? {} : { note: '📝 অন্য কিছু' }) }, born ? 'born' : old?.code)) : ''}
       ${type === 'weight' ? field('ওজন, কেজি *', inp('kg', bn(old.kg), 'inputmode="decimal"')) + `<label class="gv-check"><input type="checkbox" name="kgApprox" ${old.kgApprox ? 'checked' : ''}> আন্দাজে লেখা</label>`
-        : type === 'vaccine' && VACCINES[old.code] ? `<p><b>${esc(old.title)} টিকা</b></p>` : field(NAMES[type], inp('title', old?.title, type === 'sick' ? 'placeholder="যেমন: জ্বর, কাশি, পাতলা পায়খানা"' : other && f ? 'placeholder="যেমন: ২টা বাচ্চা দিয়েছে"' : ''))}
+        : type === 'vaccine' && VACCINES[old.code] ? `<p><b>${esc(old.title)} টিকা</b></p>` : field(NAMES[type], inp('title', old?.title, type === 'sick' ? 'placeholder="যেমন: জ্বর, কাশি, পাতলা পায়খানা"' : ''), 'gvTitle')}
+      ${kinds ? `<div class="gv-row field" id="gvKids"><label style="flex:1">পাঁঠা বাচ্চা কয়টা?${inp('kidsM', old?.kidsM ? bn(old.kidsM) : '', 'inputmode="numeric"')}</label><label style="flex:1">ছাগী বাচ্চা কয়টা?${inp('kidsF', old?.kidsF ? bn(old.kidsF) : '', 'inputmode="numeric"')}</label></div>` : ''}
       ${old ? field('তারিখ *', inp('date', old.date, `type="date" max="${today()}"`)) : when()}
+      ${kinds ? '<p class="hint" id="gvMated">তারিখ ঠিক মনে না থাকলে আন্দাজে দিন। বাচ্চা হওয়ার আনুমানিক সময় এখান থেকে ১৫০ দিন পরে ধরা হবে।</p>' : ''}${old?.code === 'mated' ? `<label class="gv-check"><input type="checkbox" name="failed" ${old.failedOn ? 'checked' : ''}> গর্ভ ধরেনি</label>` : ''}
       ${reminds ? field('পরের বার কবে?', pick('nextIn', NEXT, old.nextIn)) + inp('nextDate', old.nextIn === 'date' ? old.nextDate : '', 'type="date" aria-label="পরের তারিখ"') : ''}
       ${old && type === 'sick' ? field('সুস্থ হওয়ার তারিখ (এখনো অসুস্থ হলে খালি রাখুন)', inp('recoveredOn', old.recoveredOn, `type="date" max="${today()}"`)) : ''}
       ${type === 'weight' ? '' : old ? extra(old) : more(extra())}${saveBtn()}${old ? '<button type="button" class="btn ghost" style="width:100%;margin-top:10px;color:#a93226" data-gv="del">🗑️ এই লেখাটা মুছে দিন</button>' : ''}</form>`);
-    const sync = n => { syncWhen(n); if (reminds) q('[name=nextDate]').hidden = val('nextIn') !== 'date'; };
+    const sync = n => { syncWhen(n); if (reminds) q('[name=nextDate]').hidden = val('nextIn') !== 'date';
+      if (kinds) { const k = val('kind'); q('#gvTitle').hidden = k !== 'note' && !(old && !k); q('#gvKids').hidden = k !== 'born'; q('#gvMated').hidden = k !== 'mated'; } };
     sheet.onchange = ev => sync(ev.target.name);
     sync('');
     sheet.onsubmit = ev => {
       ev.preventDefault();
-      const t = val('type'), date = val('date'), base = old ? strip(events.find(x => x.id === old.id) || old) : {}, now = new Date().toISOString(), x = { ...base, goatId: g.id, type: t, date };
+      const kind = kinds ? val('kind') : '', t = kinds ? kind === 'note' ? 'note' : 'breed' : type, date = val('date'), base = old ? strip(events.find(x => x.id === old.id) || old) : {}, now = new Date().toISOString(), x = { ...base, goatId: g.id, type: t, date };
+      if (kinds && !kind && !old) return bad('কী হয়েছে, বেছে নিন');
       if (!goodDate(date)) return bad('তারিখ ঠিক করে দিন');
-      if (t === 'weight') {
+      if (t === 'breed' && kind) {
+        const m = numIn(val('kidsM')) || 0, fe = numIn(val('kidsF')) || 0;
+        if (![m, fe].every(n => Number.isInteger(n) && n <= 8)) return bad('বাচ্চা কয়টা, ঠিক করে লিখুন');
+        x.code = kind; delete x.kidsM; delete x.kidsF;
+        if (kind === 'born') { x.kidsM = m; x.kidsF = fe; delete x.failedOn; } else if (q('[name=failed]')) { if (q('[name=failed]').checked) x.failedOn ||= today(); else delete x.failedOn; }
+        x.title = kind === 'mated' ? 'পাঁঠা দেখানো হয়েছে' : m + fe ? `${bn(m + fe)}টা বাচ্চা দিয়েছে (${[m && `${bn(m)} পাঁঠা`, fe && `${bn(fe)} ছাগী`].filter(Boolean).join(', ')})` : 'বাচ্চা দিয়েছে';
+        x.detail = val('detail'); x.secret = val('secret');
+      } else if (t === 'weight') {
         x.kg = numIn(val('kg')); x.kgApprox = q('[name=kgApprox]').checked;
         if (!(x.kg > 0 && x.kg < 200)) return bad('ওজন ঠিক করে লিখুন');
       } else {
@@ -484,7 +524,8 @@ export function createGoats(d) {
     sec('টিকা', vac, 'আমাদের খাতায় টিকার রেকর্ড নেই', e => [nameOf(e), e.detail, next(e)]);
     sec('কৃমির ওষুধ', worm, 'আমাদের খাতায় কৃমির ওষুধের রেকর্ড নেই', e => [e.title || 'কৃমির ওষুধ', e.detail, next(e)]);
     sec('অসুখের ইতিহাস', sick, 'আমাদের খাতায় অসুখের রেকর্ড নেই', e => [e.title, e.detail, e.recoveredOn ? `সুস্থ হয়েছে: ${bnDate(e.recoveredOn)}` : 'চিকিৎসা চলছে']);
-    sec('ওজন', w, 'ওজনের রেকর্ড নেই', e => [kgText(e)]);
+    if (evOf(g, 'breed').length) sec('প্রজনন ও বাচ্চা', evOf(g, 'breed'), '', e => [e.title, e.detail, e.failedOn ? 'গর্ভ ধরেনি' : preg(g)?.ev.id === e.id ? `সম্ভবত গর্ভবতী, বাচ্চা হতে পারে ${bnDate(preg(g).due)}-এর কাছাকাছি` : '']);
+    sec('ওজন', w, 'ওজনের রেকর্ড নেই', e => [kgText(e) + (withKids(g, e.date) ? ' (গর্ভবতী অবস্থায়)' : '')]);
     rows.push(['p', g.arrived ? `খামারে আছে ${bnDate(g.arrived)} থেকে। এর আগের ইতিহাস আমাদের জানা নেই।` : 'খামারে আসার আগের ইতিহাস আমাদের জানা নেই।']);
     rows.push(['p', `কার্ড তৈরি: ${bnDate(today())}। তথ্য খামারের নিজস্ব খাতা থেকে নেওয়া, এটি পশু চিকিৎসকের সনদ নয়।`]);
     const wrap = (t, max) => { const out = []; let cur = ''; String(t).split(/\s+/).forEach(word => { const n = cur ? cur + ' ' + word : word; if (x.measureText(n).width <= max || !cur) cur = n; else { out.push(cur); cur = word; } }); if (cur) out.push(cur); return out; };
@@ -542,7 +583,7 @@ export function createGoats(d) {
     else if (s.v === 'give') giveSheet(s);
     else if (s.v === 'weigh') weighSheet(g);
     else if (s.v === 'info' && g) goatForm(g);
-    else if ((s.v === 'sick' || s.v === 'other') && g) eventForm(g, s.v);
+    else if (['sick', 'other', 'born'].includes(s.v) && g) eventForm(g, s.v);
     else if (s.v === 'edit' && g && old) eventForm(g, old.type, old);
     else if ((s.v === 'sold' || s.v === 'dead') && g) endSheet(g, s.v);
     else if (s.v === 'card' && g) cardSheet(g);
@@ -581,7 +622,7 @@ export function createGoats(d) {
       case 'med1': return go({ v: 'med', id: state.id });
       case 'weigh1': return go({ v: 'weigh', id: state.id });
       case 'give': { const s = { v: 'give', type: o.type, code: o.code, ...(o.one ? { id: o.one } : {}) }; return o.swap ? swap(s) : go(s); }
-      case 'info': case 'card': case 'sick': case 'other': case 'sold': case 'dead': return go({ v: o.gv, id: state.id });
+      case 'info': case 'card': case 'sick': case 'other': case 'born': case 'sold': case 'dead': return go({ v: o.gv, id: state.id });
       case 'edit': return go({ v: 'edit', id: state.id, ev: id });
       case 'revive':
         if (goats.some(x => x.status === 'active' && x.no === g.no)) return toast(`${bn(g.no)} নম্বর এখন আরেকটি ছাগলের। আগে এর নম্বর বদলান।`);
@@ -592,6 +633,12 @@ export function createGoats(d) {
         if (!old) return;
         saveEvent({ ...old, recoveredOn: today(), editedBy: d.user(), editedAt: new Date().toISOString() });
         return toast('সুস্থ লেখা হয়েছে ✔', { label: '↩ ফেরত', fn: () => saveEvent(old) });
+      }
+      case 'nopreg': {
+        const old = events.find(x => x.id === id);
+        if (!old) return;
+        saveEvent({ ...old, failedOn: today(), editedBy: d.user(), editedAt: new Date().toISOString() });
+        return toast('গর্ভ ধরেনি লেখা হয়েছে ✔', { label: '↩ ফেরত', fn: () => saveEvent(old) });
       }
       case 'del': {
         const old = events.find(x => x.id === state.ev);
